@@ -195,7 +195,8 @@ fun ChatDrawerContent(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (updateChecksEnabled && !BuildConfig.IS_PLAY_STORE) {
-                UpdateCard(vm)
+                val updateState by vm.updateState.collectAsStateWithLifecycle()
+                UpdateCard(updateState)
             }
 
             BackupReminderCard(
@@ -246,7 +247,7 @@ fun ChatDrawerContent(
 
                         Icon(
                             imageVector = HugeIcons.PencilEdit01,
-                            contentDescription = "Edit",
+                            contentDescription = stringResource(R.string.edit),
                             modifier = Modifier
                                 .onClick {
                                     nicknameEditState.open(settings.displaySetting.userNickname)
@@ -401,7 +402,7 @@ fun ChatDrawerContent(
                 Box {
                     DrawerAction(
                         icon = {
-                            Icon(HugeIcons.Sparkles, "Menu")
+                            Icon(HugeIcons.Sparkles, null)
                         },
                         label = {
                             Text(stringResource(R.string.menu))

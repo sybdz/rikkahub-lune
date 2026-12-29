@@ -1,8 +1,40 @@
 package me.rerere.rikkahub.data.datastore
 
+import me.rerere.ai.provider.ChatGPTRegistration
+import me.rerere.ai.provider.ProviderSetting
+
 /** 读盘后和每次修改后都要过一遍，保证内存里的设置始终是规整的。 */
 internal fun Settings.normalized(): Settings =
-    withBuiltInDefaults().withoutInvalidReferences().withValuesInRange()
+    withBuiltInDefaults().withoutInvalidReferences().withValuesInRange().withoutLegacyChatGPTCredentials()
+        .withProviderChatGPTRegistrations()
+
+// 提供商正在用的注册都记一份，提供商删掉以后还能沿用
+private fun Settings.withProviderChatGPTRegistrations(): Settings =
+    providers.filterIsInstance<ProviderSetting.ChatGPT>()
+        .mapNotNull { it.registration }
+        .fold(this) { settings, registration -> settings.withChatGPTRegistration(registration) }
+
+/** 记下 [registration]，已有同一个 `client_id` 的就替换 */
+internal fun Settings.withChatGPTRegistration(registration: ChatGPTRegistration): Settings = copy(
+    chatGPTRegistrations = chatGPTRegistrations.filterNot { it.clientId == registration.clientId } + registration
+)
+
+/** [provider] 可以直接登录回去的 ChatGPT 账号，它上次用的排在最前，其余按最近使用排序 */
+fun Settings.chatGPTAccountsFor(provider: ProviderSetting.ChatGPT): List<ChatGPTRegistration> =
+    (listOfNotNull(provider.registration) + chatGPTRegistrations.asReversed()).distinctBy { it.clientId }
+
+// 旧版本借用 Codex CLI 的 client_id 登录，拿到的凭据在官方接口上不能用，需要重新登录。旧备份里也可能有
+internal fun Settings.withoutLegacyChatGPTCredentials(): Settings =
+    mapChatGPTProviders { if (it.registration == null) it.copy(credential = null) else it }
+
+/**
+ * 去掉 ChatGPT 的登录凭据，用于设置离开本机的场合（备份、同步、推送给 Web 端）：
+ * OpenAI 要求 token 只能保存在用户自己的设备上。没有密钥的注册信息保留，恢复后可以直接重新登录。
+ */
+internal fun Settings.withoutChatGPTCredentials(): Settings = mapChatGPTProviders { it.copy(credential = null) }
+
+private fun Settings.mapChatGPTProviders(transform: (ProviderSetting.ChatGPT) -> ProviderSetting): Settings =
+    copy(providers = providers.map { if (it is ProviderSetting.ChatGPT) transform(it) else it })
 
 // 补齐缺失的内置提供商/助手/TTS，内置提供商和推荐提供商的描述信息始终以代码里的为准
 internal fun Settings.withBuiltInDefaults(): Settings {
@@ -31,12 +63,8 @@ internal fun Settings.withBuiltInDefaults(): Settings {
             else -> provider
         }
     }.toMutableList()
-    val assistants = this.assistants.ifEmpty { DEFAULT_ASSISTANTS }.toMutableList()
-    DEFAULT_ASSISTANTS.forEach { defaultAssistant ->
-        if (assistants.none { it.id == defaultAssistant.id }) {
-            assistants.add(defaultAssistant.copy())
-        }
-    }
+    // 内置助手可以删除，只在一个都不剩时补回，不按 id 逐个补齐
+    val assistants = this.assistants.ifEmpty { DEFAULT_ASSISTANTS }
     val ttsProviders = this.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }.toMutableList()
     DEFAULT_TTS_PROVIDERS.forEach { defaultTTSProvider ->
         if (ttsProviders.none { provider -> provider.id == defaultTTSProvider.id }) {
@@ -60,6 +88,11 @@ internal fun Settings.withoutInvalidReferences(): Settings {
     val validModelIds by lazy { settings.providers.flatMap { it.models }.mapTo(HashSet()) { it.id } }
     val asrProviders = settings.asrProviders.distinctBy { it.id }
     return settings.copy(
+        // 选中的助手被删除后改选第一个，避免直接读 assistantId 的地方拿到失效的 ID
+        assistantId = settings.assistantId
+            .takeIf { id -> settings.assistants.any { it.id == id } }
+            ?: settings.assistants.firstOrNull()?.id
+            ?: settings.assistantId,
         providers = settings.providers.distinctBy { it.id }.map { provider ->
             provider.copyProvider(models = provider.models.distinctBy { model -> model.id })
         },

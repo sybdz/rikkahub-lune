@@ -2,18 +2,6 @@ package me.rerere.rikkahub.data.ai.mcp
 
 import android.util.Log
 import io.ktor.client.HttpClient
-import io.ktor.client.request.HttpRequestBuilder
-import io.ktor.util.StringValues
-import io.modelcontextprotocol.kotlin.sdk.client.Client
-import io.modelcontextprotocol.kotlin.sdk.client.SseClientTransport
-import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpClientTransport
-import io.modelcontextprotocol.kotlin.sdk.shared.AbstractTransport
-import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
-import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
-import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
-import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
-import io.modelcontextprotocol.kotlin.sdk.types.Implementation
-import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,6 +21,23 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import mcp4k.client.CacheMode
+import mcp4k.client.Client
+import mcp4k.client.ClientOptions
+import mcp4k.client.VersionNegotiationMode
+import mcp4k.client.VersionNegotiationOptions
+import mcp4k.ext.SkillsClient
+import mcp4k.protocol.RequestOptions
+import mcp4k.transport.SseClientTransport
+import mcp4k.transport.SseOptions
+import mcp4k.transport.StreamableHttpClientTransport
+import mcp4k.transport.StreamableHttpOptions
+import mcp4k.transport.Transport
+import mcp4k.types.CallToolResult
+import mcp4k.types.Implementation
+import mcp4k.types.McpHttpException
+import mcp4k.types.McpProtocolException
+import mcp4k.types.Tool
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import java.util.concurrent.ConcurrentHashMap
@@ -43,6 +48,12 @@ private const val TAG = "McpSessionRegistry"
 private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
+private val PING_TIMEOUT = 10.seconds
+private val SKILL_LIST_TIMEOUT = 15.seconds
+
+// 列表会随设置一起持久化，服务器可以返回任意多个
+private const val MAX_SKILLS_PER_SERVER = 200
+private const val MAX_SKILL_TEXT_BYTES = 256 * 1024
 
 /** 单个 MCP Server 的全部运行时状态。 */
 private class McpSession(initialConfig: McpServerConfig) {
@@ -126,6 +137,10 @@ internal class McpSessionRegistry(
                 return@forEach
             }
 
+            // 地址变了，针对旧地址的授权流程不再有意义
+            if (existing.config.serverUrl != newConfig.serverUrl) {
+                oauthCoordinator.abortAuthorization(newConfig.id)
+            }
             val mustReconnect = !hasSameConnectionParameters(existing.config, newConfig)
             existing.config = newConfig
             if (mustReconnect) {
@@ -134,7 +149,34 @@ internal class McpSessionRegistry(
         }
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
+    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult =
+        useClient(serverId) { sdkClient ->
+            Log.i(TAG, "Calling tool $toolName on $serverId")
+            sdkClient.callTool(
+                name = toolName,
+                arguments = args,
+                options = RequestOptions(timeout = 120.seconds),
+            )
+        }
+
+    /** 读取用户启用的技能里的文本文件，[path] 为 null 时读取 SKILL.md 正文。 */
+    suspend fun readSkill(serverId: Uuid, uri: String, path: String?): String = useClient(serverId) { sdkClient ->
+        val enabled = settingsStore.settingsFlow.value.mcpServers
+            .find { it.id == serverId }?.commonOptions?.skills
+            ?.any { it.uri == uri && it.enable } == true
+        if (!enabled) error("Skill $uri is not enabled")
+        val skillsClient = SkillsClient(sdkClient)
+        // 每次取最新条目，服务器更新过技能时校验才对得上
+        val entry = skillsClient.get(uri)
+        val file = skillsClient.read(entry, path ?: "SKILL.md")
+        if (file.bytes.size > MAX_SKILL_TEXT_BYTES) {
+            error("${file.uri} is too large to read (${file.bytes.size} bytes, limit $MAX_SKILL_TEXT_BYTES)")
+        }
+        file.body ?: file.text ?: runCatching { file.bytes.decodeToString(throwOnInvalidSequence = true) }
+            .getOrElse { error("${file.uri} is a binary file and cannot be read as text") }
+    }
+
+    private suspend fun <T> useClient(serverId: Uuid, block: suspend (Client) -> T): T {
         val session = sessions[serverId]
             ?: throw McpClientUnavailableException("No MCP session for server $serverId")
         val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
@@ -146,19 +188,18 @@ internal class McpSessionRegistry(
         val sdkClient = session.client
             ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
         val config = session.connectedConfig ?: session.config
-        Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
         return try {
-            sdkClient.callTool(
-                request = CallToolRequest(
-                    params = CallToolRequestParams(name = toolName, arguments = args),
-                ),
-                options = RequestOptions(timeout = 120.seconds),
-            )
+            block(sdkClient)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (oauthCoordinator.needsAuthorization(config, e)) {
-                statusStore.update(config.id, McpStatus.NeedsAuthorization)
+            when {
+                e.isSessionLost() -> requestReconnect(config.id, sdkClient)
+                oauthCoordinator.needsAuthorization(config, e) ->
+                    statusStore.update(config.id, McpStatus.NeedsAuthorization())
+
+                config is McpServerConfig.SseTransportServer && e !is McpProtocolException ->
+                    reconnectIfUnresponsive(config.id, sdkClient)
             }
             throw e
         }
@@ -231,12 +272,11 @@ internal class McpSessionRegistry(
             oldClient?.let { closeClient(it, config.commonOptions.name) }
 
             val sdkClient = createSdkClient(config)
-            val transport = createTransport(config)
-            installTransportCallbacks(config, sdkClient, transport)
+            installCallbacks(config, sdkClient)
 
             try {
-                sdkClient.connect(transport)
-                val syncedConfig = syncTools(session, sdkClient, config)
+                sdkClient.connect(createTransport(config))
+                val syncedConfig = syncMetadata(session, sdkClient, config)
                 if (sessions[config.id] !== session ||
                     !hasSameConnectionParameters(config, syncedConfig)
                 ) {
@@ -258,7 +298,7 @@ internal class McpSessionRegistry(
                 closeClient(sdkClient, config.commonOptions.name)
                 Log.e(TAG, "Failed to connect MCP server ${config.id}", e)
                 if (oauthCoordinator.needsAuthorization(config, e)) {
-                    statusStore.update(config.id, McpStatus.NeedsAuthorization)
+                    statusStore.update(config.id, McpStatus.NeedsAuthorization())
                     ConnectResult.NeedsAuthorization
                 } else {
                     statusStore.update(config.id, McpStatus.Error.from(e))
@@ -282,7 +322,7 @@ internal class McpSessionRegistry(
                 val connectedConfig = session.connectedConfig ?: return@withLock
                 statusStore.update(config.id, McpStatus.Connecting)
                 try {
-                    val syncedConfig = syncTools(session, sdkClient, session.config)
+                    val syncedConfig = syncMetadata(session, sdkClient, session.config)
                     session.config = syncedConfig
                     if (hasSameConnectionParameters(connectedConfig, syncedConfig)) {
                         session.connectedConfig = syncedConfig
@@ -293,8 +333,13 @@ internal class McpSessionRegistry(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    if (oauthCoordinator.needsAuthorization(config, e)) {
-                        statusStore.update(config.id, McpStatus.NeedsAuthorization)
+                    if (e.isSessionLost()) {
+                        session.client = null
+                        session.connectedConfig = null
+                        closeClient(sdkClient, config.commonOptions.name)
+                        reconnectConfig = session.config
+                    } else if (oauthCoordinator.needsAuthorization(config, e)) {
+                        statusStore.update(config.id, McpStatus.NeedsAuthorization())
                     } else {
                         statusStore.update(config.id, McpStatus.Error.from(e))
                     }
@@ -304,21 +349,29 @@ internal class McpSessionRegistry(
         reconnectConfig?.let { addClient(it) }
     }
 
-    private suspend fun syncTools(
+    private suspend fun syncMetadata(
         session: McpSession,
         sdkClient: Client,
         connectionConfig: McpServerConfig,
     ): McpServerConfig {
-        val serverTools = sdkClient.listTools().tools
+        val serverTools = sdkClient.listTools(cacheMode = CacheMode.Refresh).tools
         Log.i(TAG, "Synced ${serverTools.size} tools from ${connectionConfig.id}")
+        val serverSkills = listSkills(sdkClient, connectionConfig)
+        val serverInfo = sdkClient.serverInfo?.toMcpServerInfo()
         var updatedConfig = connectionConfig
         settingsStore.update { old ->
             old.copy(
                 mcpServers = old.mcpServers.map { storedConfig ->
                     if (storedConfig.id != connectionConfig.id) return@map storedConfig
                     val tools = mergeTools(storedConfig.commonOptions.tools, serverTools)
-                    storedConfig.clone(commonOptions = storedConfig.commonOptions.copy(tools = tools))
-                        .also { updatedConfig = it }
+                    storedConfig.clone(
+                        commonOptions = storedConfig.commonOptions.copy(
+                            tools = tools,
+                            skills = serverSkills?.let { mergeSkills(storedConfig.commonOptions.skills, it) }
+                                ?: storedConfig.commonOptions.skills,
+                            serverInfo = serverInfo ?: storedConfig.commonOptions.serverInfo,
+                        )
+                    ).also { updatedConfig = it }
                 }
             )
         }
@@ -326,22 +379,48 @@ internal class McpSessionRegistry(
         return updatedConfig
     }
 
-    private fun installTransportCallbacks(
-        config: McpServerConfig,
-        sdkClient: Client,
-        transport: AbstractTransport,
-    ) {
-        transport.onClose {
-            Log.i(TAG, "Transport closed for ${config.id} (${config.commonOptions.name})")
+    /** 技能是可选能力，列出失败时返回 null，不影响连接和工具。 */
+    private suspend fun listSkills(sdkClient: Client, config: McpServerConfig): List<McpSkill>? = try {
+        val listing = SkillsClient(sdkClient, skipInvalid = true)
+            .list(options = RequestOptions(timeout = SKILL_LIST_TIMEOUT))
+        if (listing.invalid.isNotEmpty()) {
+            Log.w(TAG, "Ignored ${listing.invalid.size} invalid skills from ${config.id}: ${listing.invalid.take(3)}")
+        }
+        listing.skills.take(MAX_SKILLS_PER_SERVER).map { it.toMcpSkill() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "Failed to list skills from ${config.id}", e)
+        null
+    }
+
+    private fun installCallbacks(config: McpServerConfig, sdkClient: Client) {
+        sdkClient.onClose = {
+            Log.i(TAG, "Connection closed for ${config.id} (${config.commonOptions.name})")
             requestReconnect(config.id, sdkClient)
         }
-        transport.onError { error ->
-            Log.e(TAG, "Transport error for ${config.id}: ${error.message}")
-            if (!isSseStreamGiveUpError(error)) requestReconnect(config.id, sdkClient)
+        // 后台错误不代表连接已断开，传输会自行恢复，无法恢复时才触发 onClose
+        sdkClient.onError = { error ->
+            Log.w(TAG, "Transport error for ${config.id}: ${error.message}")
         }
     }
 
-    /** 合并重复的 onError/onClose 通知，并保证每个 Session 最多只有一个重连任务。 */
+    /** SSE 长连接可能在切换网络后静默失效，只表现为请求失败或超时；用 ping 区分连接失效与工具本身出错。 */
+    private fun reconnectIfUnresponsive(configId: Uuid, sdkClient: Client) {
+        appScope.launch {
+            try {
+                sdkClient.ping(RequestOptions(timeout = PING_TIMEOUT))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: McpProtocolException) {
+                // 服务器有应答，只是不支持 ping
+            } catch (_: Exception) {
+                requestReconnect(configId, sdkClient)
+            }
+        }
+    }
+
+    /** 合并重复的断线通知，并保证每个 Session 最多只有一个重连任务。 */
     private fun requestReconnect(
         configId: Uuid,
         sourceClient: Client?,
@@ -424,43 +503,40 @@ internal class McpSessionRegistry(
     }
 
     private fun createSdkClient(config: McpServerConfig): Client = Client(
-        clientInfo = Implementation(name = config.commonOptions.name, version = "1.0")
+        clientInfo = Implementation(name = config.commonOptions.name, version = "1.0"),
+        options = ClientOptions(
+            versionNegotiation = VersionNegotiationOptions(
+                mode = when (config) {
+                    // HTTP+SSE 只存在于使用 initialize 握手的旧协议，无需探测
+                    is McpServerConfig.SseTransportServer -> VersionNegotiationMode.Legacy
+                    is McpServerConfig.StreamableHTTPServer -> VersionNegotiationMode.Auto
+                }
+            ),
+        ),
     )
 
-    private fun createTransport(config: McpServerConfig): AbstractTransport = when (config) {
-        is McpServerConfig.SseTransportServer -> SseClientTransport(
-            urlString = config.url,
-            client = httpClient,
-            requestBuilder = { appendResolvedHeaders(config) },
-        )
+    private fun createTransport(config: McpServerConfig): Transport {
+        // 同名请求头按 HTTP 语义合并为逗号分隔的一个值
+        val headers = config.resolvedHeaders()
+            .groupBy { it.first.lowercase() }
+            .values
+            .associate { entries -> entries.first().first to entries.joinToString(", ") { it.second } }
+        return when (config) {
+            is McpServerConfig.SseTransportServer ->
+                SseClientTransport(config.url, httpClient, SseOptions(headers = headers))
 
-        is McpServerConfig.StreamableHTTPServer -> StreamableHttpClientTransport(
-            url = config.url,
-            client = httpClient,
-            requestBuilder = { appendResolvedHeaders(config) },
-        )
-    }
-
-    private fun HttpRequestBuilder.appendResolvedHeaders(config: McpServerConfig) {
-        headers.appendAll(StringValues.build {
-            config.resolvedHeaders().forEach { (name, value) -> append(name, value) }
-        })
+            is McpServerConfig.StreamableHTTPServer ->
+                StreamableHttpClientTransport(config.url, httpClient, StreamableHttpOptions(headers = headers))
+        }
     }
 
     private fun calculateBackoffDelay(attempt: Int): Long {
         val exponentialDelay = BASE_RECONNECT_DELAY_MS * (1L shl (attempt - 1).coerceAtMost(10))
         return exponentialDelay.coerceAtMost(MAX_RECONNECT_DELAY_MS)
     }
-
-    private fun isSseStreamGiveUpError(error: Throwable): Boolean {
-        val message = generateSequence(error) { it.cause }
-            .mapNotNull { it.message }
-            .joinToString(" ")
-        return message.contains("Maximum reconnection attempts exceeded", ignoreCase = true)
-    }
 }
 
-/** 只包含会影响实际连接的字段；工具开关和 Schema 变化不会触发重连。 */
+/** 只包含会影响实际连接的字段；工具开关、Schema 和服务器信息变化不会触发重连。 */
 internal data class McpConnectionKey(
     val transportType: String,
     val serverUrl: String,
@@ -483,6 +559,10 @@ private fun hasSameConnectionParameters(
     right: McpServerConfig?,
 ): Boolean = left != null && right != null && left.connectionKey() == right.connectionKey()
 
+/** 服务器已不认识当前会话（例如重启过）。规范要求返回 404，也有不少实现返回 400。 */
+private fun Throwable.isSessionLost(): Boolean =
+    this is McpHttpException && (status == 404 || status == 400)
+
 private fun McpServerConfig.resolvedHeaders(): List<Pair<String, String>> {
     // 设置页“添加请求头”后未填写会留下空名称，OkHttp 会直接抛出 "name is empty"
     val base = commonOptions.headers.filter { it.first.isNotBlank() }
@@ -495,17 +575,20 @@ private fun McpServerConfig.resolvedHeaders(): List<Pair<String, String>> {
     }
 }
 
-private fun mergeTools(storedTools: List<McpTool>, serverTools: List<Tool>): List<McpTool> {
+internal fun mergeTools(storedTools: List<McpTool>, serverTools: List<Tool>): List<McpTool> {
     val toolsByName = storedTools.associateBy { it.name }
     return serverTools.map { serverTool ->
+        val title = serverTool.displayName.takeIf { it.isNotBlank() && it != serverTool.name }
         toolsByName[serverTool.name]?.copy(
+            title = title,
             description = serverTool.description,
-            inputSchema = serverTool.inputSchema.toSchema(),
+            inputSchema = serverTool.inputSchema.toInputSchema(),
         ) ?: McpTool(
             name = serverTool.name,
+            title = title,
             description = serverTool.description,
             enable = true,
-            inputSchema = serverTool.inputSchema.toSchema(),
+            inputSchema = serverTool.inputSchema.toInputSchema(),
         )
     }
 }

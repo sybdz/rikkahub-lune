@@ -40,6 +40,7 @@ import me.rerere.hugeicons.stroke.FileAdd
 import me.rerere.hugeicons.stroke.FileEdit
 import me.rerere.hugeicons.stroke.FileView
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.workspaceNameOfLabel
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.ui.components.ai.BackgroundTaskLog
@@ -52,6 +53,13 @@ import me.rerere.ui.richtext.DiffRemovedColor
 import me.rerere.ui.richtext.DiffView
 import me.rerere.ui.richtext.parseDiffStats
 import org.koin.compose.koinInject
+
+private fun ToolUIContext.workspaceName(): String? =
+    arguments.getStringContent("workspace")?.takeIf { it.isNotBlank() }?.let(::workspaceNameOfLabel)
+
+/** 放在最前面: 标题过长会省略末尾, 而审批时必须看得到要在哪个工作区执行 */
+private fun ToolUIContext.withWorkspaceName(title: String): String =
+    workspaceName()?.let { "$it · $title" } ?: title
 
 /**
  * 工作空间编辑文件: 摘要显示增删统计与精简 diff, 详情为完整 diff view
@@ -66,7 +74,9 @@ object EditFileToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String {
         val path = context.arguments.getStringContent("path")
-        return if (path != null) stringResource(R.string.tool_ui_edit_file, path) else stringResource(R.string.tool_ui_edit_file_default)
+        return context.withWorkspaceName(
+            if (path != null) stringResource(R.string.tool_ui_edit_file, path) else stringResource(R.string.tool_ui_edit_file_default)
+        )
     }
 
     /**
@@ -169,7 +179,9 @@ object ReadFileToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String {
         val path = context.arguments.getStringContent("path")
-        return if (path != null) stringResource(R.string.tool_ui_read_file, path) else stringResource(R.string.tool_ui_read_file_default)
+        return context.withWorkspaceName(
+            if (path != null) stringResource(R.string.tool_ui_read_file, path) else stringResource(R.string.tool_ui_read_file_default)
+        )
     }
 
     /** 已执行时从输出 JSON 读取文件内容 */
@@ -210,7 +222,9 @@ object WriteFileToolUI : ToolUIRenderer {
     @Composable
     override fun title(context: ToolUIContext): String {
         val path = context.arguments.getStringContent("path")
-        return if (path != null) stringResource(R.string.tool_ui_write_file, path) else stringResource(R.string.tool_ui_write_file_default)
+        return context.withWorkspaceName(
+            if (path != null) stringResource(R.string.tool_ui_write_file, path) else stringResource(R.string.tool_ui_write_file_default)
+        )
     }
 
     private fun textOf(context: ToolUIContext): String? =
@@ -291,37 +305,60 @@ private fun FileContentPreview(path: String?, code: String) {
 }
 
 /**
- * 工作空间执行 Shell: 摘要显示退出状态与输出首部, 详情为命令 + stdout/stderr
+ * 工作空间执行 Shell: 有 description 时标题用它, 命令放进摘要; 摘要显示退出状态与输出首部, 详情为命令 + stdout/stderr
  */
 object ShellToolUI : ToolUIRenderer {
     private const val TITLE_MAX_CHARS = 40
     private const val SUMMARY_MAX_LINES = 8
+    private const val SUMMARY_COMMAND_MAX_LINES = 3
+
+    private fun descriptionOf(context: ToolUIContext): String? =
+        context.arguments.getStringContent("description")?.trim()?.takeIf { it.isNotEmpty() }
 
     override val toolName: String = "workspace_shell"
 
     override fun icon(context: ToolUIContext): ImageVector = HugeIcons.ComputerTerminal01
 
     @Composable
-    override fun title(context: ToolUIContext): String {
+    override fun title(context: ToolUIContext): String = context.withWorkspaceName(actionTitle(context))
+
+    @Composable
+    private fun actionTitle(context: ToolUIContext): String {
+        descriptionOf(context)?.let { return it }
         val command = context.arguments.getStringContent("command") ?: return stringResource(R.string.tool_ui_shell_default)
         val preview = command.replace("\n", " ").trim()
         val truncated = if (preview.length > TITLE_MAX_CHARS) preview.take(TITLE_MAX_CHARS) + "…" else preview
         return stringResource(R.string.tool_ui_shell, truncated)
     }
 
-    override fun hasSummary(context: ToolUIContext): Boolean = context.content != null
+    // 标题换成 description 后命令要在摘要里露出来, 等待审批时用户才看得到要执行什么
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        context.content != null || descriptionOf(context) != null
 
     @Composable
     override fun Summary(context: ToolUIContext) {
-        val content = context.content ?: return
+        val content = context.content
+        val command = context.arguments.getStringContent("command")?.trim()
+            .takeIf { descriptionOf(context) != null && !it.isNullOrEmpty() }
         val combined = remember(content) {
-            listOf(content.getStringContent("stdout"), content.getStringContent("stderr"))
+            listOf(content?.getStringContent("stdout"), content?.getStringContent("stderr"))
                 .filterNot { it.isNullOrBlank() }
                 .joinToString("\n")
                 .trim()
         }
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            ShellExitStatus(content, MaterialTheme.typography.labelSmall)
+            if (command != null) {
+                Text(
+                    text = command,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp,
+                    maxLines = SUMMARY_COMMAND_MAX_LINES,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (content != null) ShellExitStatus(content, MaterialTheme.typography.labelSmall)
             if (combined.isNotEmpty()) {
                 Box(
                     modifier = Modifier
@@ -368,14 +405,18 @@ object ShellToolUI : ToolUIRenderer {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = stringResource(R.string.tool_ui_shell_default),
+                    text = descriptionOf(context) ?: stringResource(R.string.tool_ui_shell_default),
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                 )
                 ShellExitStatus(content, MaterialTheme.typography.labelMedium)
             }
             HighlightCodeBlock(
-                code = if (cwd.isNullOrBlank()) command else "# cwd: $cwd\n$command",
+                code = buildString {
+                    context.workspaceName()?.let { appendLine("# workspace: $it") }
+                    if (!cwd.isNullOrBlank()) appendLine("# cwd: $cwd")
+                    append(command)
+                },
                 language = "bash",
                 modifier = Modifier.fillMaxWidth(),
             )

@@ -33,15 +33,16 @@ import androidx.compose.ui.unit.dp
 import me.rerere.ui.toast.ToastType
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.provider.ChatGPTRegistration
 import me.rerere.ai.provider.ProviderQuota
 import me.rerere.ai.provider.UsageWindow
 import me.rerere.ai.provider.supportsQuota
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.account.AccountLoginStatus
-import me.rerere.rikkahub.data.ai.account.ChatGPTAuth
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.rikkahub.data.ai.account.ProviderAccountManager
 import me.rerere.rikkahub.data.datastore.DEFAULT_PROVIDERS
+import me.rerere.rikkahub.data.datastore.chatGPTAccountsFor
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
@@ -61,6 +62,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroupScope
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.switchItem
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -71,6 +73,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.launch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.koin.compose.koinInject
+import me.rerere.rikkahub.utils.openUrl
 import me.rerere.rikkahub.utils.toMessageTimeString
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -118,16 +121,14 @@ fun ProviderConfigure(
             is ProviderSetting.ChatGPT -> ProviderConfigureAccount(
                 provider = provider,
                 onEdit = onEdit,
-                serviceName = "ChatGPT",
-                plan = provider.credential?.plan?.let { "ChatGPT ${ChatGPTAuth.planDisplayName(it)}" },
+                signInLabel = stringResource(R.string.setting_provider_page_continue_with_chatgpt),
                 disclaimer = stringResource(R.string.setting_provider_page_chatgpt_disclaimer),
             )
 
             is ProviderSetting.Grok -> ProviderConfigureAccount(
                 provider = provider,
                 onEdit = onEdit,
-                serviceName = "Grok",
-                plan = null,
+                signInLabel = stringResource(R.string.setting_provider_page_sign_in_with, "Grok"),
                 disclaimer = stringResource(R.string.setting_provider_page_grok_disclaimer),
             )
         }
@@ -359,13 +360,15 @@ private fun ProviderConfigureOpenAI(
     }
 }
 
+// 套餐用量、应用的用量上限和断开连接都在这里管理
+private const val CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage"
+
 // 账号类提供商：登录状态、用量和说明
 @Composable
 private fun ProviderConfigureAccount(
     provider: ProviderSetting.Account,
     onEdit: (provider: ProviderSetting) -> Unit,
-    serviceName: String,
-    plan: String?,
+    signInLabel: String,
     disclaimer: String,
 ) {
     val context = LocalContext.current
@@ -374,6 +377,11 @@ private fun ProviderConfigureAccount(
     val loginStatus by accountManager.loginStatus.collectAsStateWithLifecycle()
     val status = loginStatus[provider.id]
     val credential = provider.credential
+    // 以前登录过的 ChatGPT 账号，可以直接登录回去
+    val settings = LocalSettings.current
+    val savedAccounts = (provider as? ProviderSetting.ChatGPT)?.let { settings.chatGPTAccountsFor(it) }.orEmpty()
+    val toaster = LocalToaster.current
+    val sessionNotRevokedWarning = stringResource(R.string.setting_provider_page_chatgpt_session_not_revoked)
 
     CardGroup {
         nameItem(provider, onEdit)
@@ -383,11 +391,16 @@ private fun ProviderConfigureAccount(
         if (credential != null) {
             item(
                 leadingContent = { CardGroupIcon(HugeIcons.UserCircle) },
-                supportingContent = plan?.let { { Text(it) } },
                 headlineContent = { Text(credential.email ?: stringResource(R.string.setting_provider_page_signed_in)) },
             )
             item(
-                onClick = { scope.launch { accountManager.logout(provider.id) } },
+                onClick = {
+                    scope.launch {
+                        if (!accountManager.logout(provider.id)) {
+                            toaster.show(sessionNotRevokedWarning, type = ToastType.Warning)
+                        }
+                    }
+                },
                 leadingContent = {
                     CardGroupIcon(
                         icon = HugeIcons.Logout03,
@@ -424,20 +437,51 @@ private fun ProviderConfigureAccount(
                 headlineContent = { Text(stringResource(R.string.setting_provider_page_waiting_authorization)) },
             )
         } else {
+            val lastAccount = savedAccounts.firstOrNull()
             item(
-                onClick = { accountManager.startLogin(provider.id, context) },
+                onClick = { accountManager.startLogin(provider.id, context, lastAccount) },
                 leadingContent = { CardGroupIcon(HugeIcons.Login03) },
-                supportingContent = (status as? AccountLoginStatus.Failed)?.let { failed ->
-                    { Text(failed.message, color = MaterialTheme.colorScheme.error) }
+                supportingContent = when (status) {
+                    is AccountLoginStatus.Failed -> {
+                        { Text(status.message, color = MaterialTheme.colorScheme.error) }
+                    }
+
+                    else -> lastAccount?.let { { Text(it.label(savedAccounts)) } }
                 },
                 trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
-                headlineContent = { Text(stringResource(R.string.setting_provider_page_sign_in_with, serviceName)) },
+                headlineContent = { Text(signInLabel) },
             )
+            savedAccounts.drop(1).forEach { account ->
+                item(
+                    onClick = { accountManager.startLogin(provider.id, context, account) },
+                    leadingContent = { CardGroupIcon(HugeIcons.Login03) },
+                    supportingContent = { Text(account.label(savedAccounts)) },
+                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    headlineContent = { Text(signInLabel) },
+                )
+            }
+            if (lastAccount != null) {
+                item(
+                    onClick = { accountManager.startLogin(provider.id, context) },
+                    leadingContent = { CardGroupIcon(HugeIcons.UserCircle) },
+                    trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    headlineContent = { Text(stringResource(R.string.setting_provider_page_chatgpt_other_account)) },
+                )
+            }
         }
     }
 
     if (provider.supportsQuota) {
         AccountUsage(provider)
+    } else if (provider is ProviderSetting.ChatGPT && credential != null) {
+        CardGroup(title = { Text(stringResource(R.string.setting_provider_page_usage)) }) {
+            item(
+                onClick = { context.openUrl(CHATGPT_USAGE_URL) },
+                leadingContent = { CardGroupIcon(HugeIcons.DashboardSpeed02) },
+                trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                headlineContent = { Text(stringResource(R.string.setting_provider_page_chatgpt_manage_usage)) },
+            )
+        }
     }
 
     Text(
@@ -446,6 +490,12 @@ private fun ProviderConfigureAccount(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 4.dp),
     )
+}
+
+// 同一个邮箱在不同工作区下是不同的注册，邮箱重复时带上 client_id 的末尾几位区分
+private fun ChatGPTRegistration.label(accounts: List<ChatGPTRegistration>): String {
+    val email = email ?: return clientId
+    return if (accounts.count { it.email == email } > 1) "$email (${clientId.takeLast(6)})" else email
 }
 
 // 订阅用量：每个窗口一条进度和重置时间
