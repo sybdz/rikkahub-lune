@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.agent.ApprovalReview
 import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.isAdmissionTimeout
 import me.rerere.ai.agent.runAgent
@@ -47,6 +48,7 @@ import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
+import me.rerere.rikkahub.data.ai.ToolApprovalReviewer
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
@@ -75,6 +77,7 @@ import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.localFileUrls
 import me.rerere.rikkahub.data.model.replaceUserRegexes
+import me.rerere.rikkahub.data.model.revokeAutoApprovals
 import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withAssistantUpdate
@@ -109,7 +112,12 @@ data class ChatError(
     val conversationId: Uuid? = null,
     val timestamp: Long = System.currentTimeMillis(),
     val solution: ChatErrorSolution? = null,
-)
+    /** 几秒后自动消失；要等很久才出结果的操作设为 false，失败时用户多半没盯着屏幕 */
+    val autoDismiss: Boolean = true,
+) {
+    /** 不属于任何对话的错误在哪个对话里都显示 */
+    fun isVisibleIn(id: Uuid): Boolean = conversationId == null || conversationId == id
+}
 
 enum class ChatErrorSolution {
     CheckFastModelSettings,
@@ -125,6 +133,7 @@ class ChatService(
     private val memoryConsolidationScheduler: MemoryConsolidationScheduler,
     private val translationHandler: TranslationHandler,
     private val metaGenerator: ConversationMetaGenerator,
+    private val toolApprovalReviewer: ToolApprovalReviewer,
     val mcpManager: McpManager,
     private val filesManager: FilesManager,
     private val folderRepository: FolderRepository,
@@ -202,19 +211,26 @@ class ChatService(
         conversationId: Uuid? = null,
         title: String? = null,
         solution: ChatErrorSolution? = null,
+        autoDismiss: Boolean = true,
     ) {
         if (error is CancellationException) return
-        _errors.update {
-            it + ChatError(title = title, error = error, conversationId = conversationId, solution = solution)
-        }
+        val added = ChatError(
+            title = title,
+            error = error,
+            conversationId = conversationId,
+            solution = solution,
+            autoDismiss = autoDismiss,
+        )
+        _errors.update { it + added }
     }
 
     fun dismissError(id: Uuid) {
         _errors.update { list -> list.filter { it.id != id } }
     }
 
-    fun clearAllErrors() {
-        _errors.value = emptyList()
+    /** 清掉在这个对话里显示的错误，其他对话的留着 */
+    fun clearErrors(conversationId: Uuid) {
+        _errors.update { list -> list.filterNot { it.isVisibleIn(conversationId) } }
     }
 
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
@@ -725,7 +741,9 @@ class ChatService(
                     ?.let { nodeId -> latest.messageNodes.indexOfFirst { it.id == nodeId } }
                     ?.takeIf { it != -1 }
                     ?: latest.messageNodes.size
-                latest.copy(chatSuggestions = emptyList()).withoutUnresumableToolCalls(untilNode)
+                val cleaned = latest.copy(chatSuggestions = emptyList()).withoutUnresumableToolCalls(untilNode)
+                // 等审批期间关掉了自动审批，之前放行但还没执行的调用也要用户确认
+                if (isAutoApprovalEnabled()) cleaned else cleaned.revokeAutoApprovals(regenerateNodeId)
             }
 
             var target = replyTargetOf(conversation, regenerateNodeId)
@@ -735,7 +753,7 @@ class ChatService(
             // 中途压缩把检查点插在回复之后；重新生成较早的消息时后面还有别的节点，不压缩
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
-            val turn = requestFactory.createContext(settings, conversation)
+            val turn = requestFactory.createContext(settings, conversation, target.history)
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
@@ -751,6 +769,7 @@ class ChatService(
             try {
                 while (true) {
                     val replyNodeId = target.nodeId
+                    val history = target.history
                     val freshReply = afterCompression
                     val (request, hooks) = requestFactory.createAgent(
                         turn = turn,
@@ -767,6 +786,10 @@ class ChatService(
                                 return@pause false
                             }
                             true
+                        },
+                        reviewApprovals = { message, calls ->
+                            // 接着已有回复写时 history 的最后一条是它的旧版本
+                            reviewToolApprovals(session, turn, history.filter { it.id != message.id } + message, calls)
                         },
                     )
                     finishReason = null
@@ -795,6 +818,11 @@ class ChatService(
                             is AgentEvent.Retrying -> {
                                 logRetry(event.attempt)
                                 session.processingStatus.value = retryStatus(event.attempt)
+                            }
+
+                            AgentEvent.ReviewingApprovals -> if (isAutoApprovalEnabled()) {
+                                session.processingStatus.value =
+                                    context.getString(R.string.chat_page_auto_approval_reviewing)
                             }
 
                             is AgentEvent.Finished -> {
@@ -874,6 +902,35 @@ class ChatService(
                 title = context.getString(R.string.error_title_generation)
             )
             return TurnResult.Failed
+        }
+    }
+
+    // 每次都读最新的开关：生成到一半关掉后，后面的工具调用要立刻恢复手动审批
+    private fun isAutoApprovalEnabled(): Boolean = settingsStore.settingsFlow.value.enableToolAutoApproval
+
+    /** 自动审批开启时让快速模型审核工具调用，审核失败时报告错误，全部留给用户审批 */
+    private suspend fun reviewToolApprovals(
+        session: ConversationSession,
+        turn: ChatTurnContext,
+        messages: List<UIMessage>,
+        calls: List<UIMessagePart.Tool>,
+    ): Map<String, ApprovalReview> {
+        if (!isAutoApprovalEnabled()) return emptyMap()
+        return try {
+            val reviews = toolApprovalReviewer.review(turn, messages, calls)
+            // 审核期间可能刚被关掉
+            if (isAutoApprovalEnabled()) reviews else emptyMap()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to review tool approvals for ${session.id}", e)
+            addError(
+                error = e,
+                conversationId = session.id,
+                title = context.getString(R.string.error_title_auto_approval),
+                solution = ChatErrorSolution.CheckFastModelSettings,
+            )
+            emptyMap()
         }
     }
 
@@ -1023,7 +1080,12 @@ class ChatService(
                 ) { result ->
                     // 停止生成取消的不算失败，addError 会忽略
                     result.onFailure { e ->
-                        addError(e, session.id, title = context.getString(R.string.error_title_compress_conversation))
+                        addError(
+                            error = e,
+                            conversationId = session.id,
+                            title = context.getString(R.string.error_title_compress_conversation),
+                            autoDismiss = false,
+                        )
                     }
                 }
             }
@@ -1057,7 +1119,12 @@ class ChatService(
                 result.onFailure { e ->
                     Log.w(TAG, "Auto compression failed", e)
                     // 这一轮的回复已经完成，压缩失败不暂停队列；取消时 addError 会忽略
-                    addError(e, session.id, title = context.getString(R.string.error_title_auto_compress))
+                    addError(
+                        error = e,
+                        conversationId = session.id,
+                        title = context.getString(R.string.error_title_auto_compress),
+                        autoDismiss = false,
+                    )
                 }
             }
         }
@@ -1129,7 +1196,12 @@ class ChatService(
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(TAG, "Mid-turn compression failed", e)
-            addError(e, session.id, title = context.getString(R.string.error_title_auto_compress))
+            addError(
+                error = e,
+                conversationId = session.id,
+                title = context.getString(R.string.error_title_auto_compress),
+                autoDismiss = false,
+            )
             false
         } finally {
             session.processingStatus.value = null
@@ -1149,6 +1221,8 @@ class ChatService(
         clearSuggestions: Boolean,
         midTurn: Boolean = false,
     ) {
+        // 上次压缩失败的错误不会自动消失，重新压缩时清掉：成功了不该还显示失败，再失败也不会越堆越多
+        _errors.update { list -> list.filterNot { !it.autoDismiss && it.conversationId == session.id } }
         val conversation = session.state.value
         val nodes = conversation.messageNodes
         val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
@@ -1172,8 +1246,13 @@ class ChatService(
             node.currentMessage.getTools().any { it.isPending || it.canResumeExecution }
         }) { context.getString(R.string.chat_page_compress_handle_pending_tools) }
 
-        // 必须和对话用同一个模型、同一套请求组装，才能命中提示词缓存
-        val turn = requestFactory.createContext(settingsStore.awaitLoaded(), conversation)
+        // 必须和对话用同一个模型、同一套请求组装，才能命中提示词缓存；
+        // 历史也传完整的，只传要压缩的那段会让工具列表和对话不一致
+        val turn = requestFactory.createContext(
+            settings = settingsStore.awaitLoaded(),
+            conversation = conversation,
+            history = conversation.currentMessages,
+        )
         val summary = requestFactory.generateCompressionSummary(
             turn = turn,
             messages = conversation.currentMessages.take(endIndex),
@@ -1182,6 +1261,11 @@ class ChatService(
                 locale = Locale.getDefault().displayName,
                 midTurn = midTurn,
             ),
+            onRetry = { attempt ->
+                logRetry(attempt)
+                session.processingStatus.value = retryStatus(attempt)
+            },
+            onReceiving = { session.processingStatus.value = context.getString(R.string.chat_page_compressing) },
         )
 
         // 原消息原样保留，摘要插在压缩范围的最后一条消息之后。摘要生成期间对话可能已变化，

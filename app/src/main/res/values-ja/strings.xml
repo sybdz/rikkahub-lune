@@ -2046,4 +2046,18 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="workspace_sandbox_public_access">パブリックポートへのアクセス</string>
   <string name="workspace_sandbox_public_access_desc">AI がサンドボックス内で実行中の Web ページへのリンクを提示できるようにします。リンクを知っている人は誰でも開けます。サンドボックスが一時停止すると、リンクは機能しなくなります</string>
   <string name="workspace_sandbox_locked">サービス、テンプレート、一時停止の動作、パブリックアクセスを変更するには、詳細ページでサンドボックスをリセットしてください</string>
+  <string name="setting_provider_page_category_all">すべて</string>
+  <string name="setting_provider_page_category_official">公式</string>
+  <string name="setting_provider_page_category_aggregator">アグリゲーター</string>
+  <string name="setting_provider_page_category_third_party">サードパーティ</string>
+  <string name="setting_provider_page_category_custom">カスタム</string>
+  <string name="setting_model_page_enable_tool_auto_approval">ツールを自動承認</string>
+  <string name="setting_model_page_enable_tool_auto_approval_desc">承認が必要なツール呼び出しを高速モデルが審査します。安全なものはすぐに実行され、それ以外は確認を求めます</string>
+  <string name="chat_page_auto_approval_reviewing">ツール呼び出しを審査中…</string>
+  <string name="error_title_auto_approval">自動承認に失敗しました</string>
+  <string name="error_auto_approval_timeout">高速モデルによるツール呼び出しの審査がタイムアウトしました</string>
+  <string name="stats_page_source_tool_approval">ツールの承認</string>
+  <string name="chat_message_tool_auto_approved">高速モデルによる自動承認</string>
+  <string name="chat_message_tool_review_reason">自動審査：%1$s</string>
+  <string name="auto_approval_arguments_too_long">引数が長すぎるため自動審査できません</string>
 </resources>
